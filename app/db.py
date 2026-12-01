@@ -21,9 +21,12 @@ def _make_engine(url: str):
     if url.startswith("sqlite"):
 
         @event.listens_for(eng, "connect")
-        def _enable_foreign_keys(dbapi_connection, _record):
+        def _set_sqlite_pragmas(dbapi_connection, _record):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            # Writers wait on a locked database instead of failing straight
+            # away, so on-site edits do not collide with a sheet being saved.
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
     return eng

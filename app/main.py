@@ -7,11 +7,14 @@ Run via Docker Compose (see docker-compose.yml) or locally:
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, selectinload
 
 from . import solver
@@ -44,6 +47,117 @@ from .schemas import (
 )
 
 MAX_SHIM_TYPES = 4
+
+logger = logging.getLogger("stand_shim")
+
+
+class FootSnapshot:
+    """Immutable copy of a foot's committed state at issue time."""
+
+    __slots__ = ("id", "label", "unshimmed_height_dmm", "tightened", "actual_stack")
+
+    def __init__(self, foot: Foot):
+        self.id = foot.id
+        self.label = foot.label
+        self.unshimmed_height_dmm = foot.unshimmed_height_dmm
+        self.tightened = foot.tightened
+        self.actual_stack = tuple(sorted(foot.actual_stack or []))
+
+    def to_state(self) -> dict:
+        return {
+            "foot_id": self.id,
+            "label": self.label,
+            "unshimmed_height_dmm": self.unshimmed_height_dmm,
+            "tightened": self.tightened,
+            "actual_stack": list(self.actual_stack),
+        }
+
+    def to_spec(self) -> solver.FootSpec:
+        return solver.FootSpec(
+            id=self.id,
+            label=self.label,
+            unshimmed_height_dmm=self.unshimmed_height_dmm,
+            tightened=self.tightened,
+            actual_stack=self.actual_stack,
+        )
+
+
+class LinePayload:
+    """Plain data for one sheet line, independent of any ORM session."""
+
+    __slots__ = (
+        "foot_id",
+        "foot_label",
+        "tightened",
+        "actual_stack",
+        "required_add_dmm",
+        "stack",
+        "rework",
+    )
+
+    def __init__(
+        self,
+        foot_id: int,
+        foot_label: str,
+        tightened: bool,
+        actual_stack: list[int],
+        required_add_dmm: int | None,
+        stack: list[int],
+        rework: bool,
+    ):
+        self.foot_id = foot_id
+        self.foot_label = foot_label
+        self.tightened = tightened
+        self.actual_stack = actual_stack
+        self.required_add_dmm = required_add_dmm
+        self.stack = stack
+        self.rework = rework
+
+
+@dataclass(frozen=True)
+class SheetPayload:
+    """Everything needed to persist a sheet, as immutable plain data."""
+
+    feasible: bool
+    reason: str | None
+    target_height_dmm: int | None
+    rework_count: int
+    total_pieces: int
+    candidate_heights_dmm: tuple[int, ...]
+    shim_types: tuple[dict, ...]
+    usage: dict[str, int]
+    kept_usage: dict[str, int]
+    new_usage: dict[str, int]
+    foot_states: tuple[dict, ...]
+    lines: tuple[LinePayload, ...]
+
+
+class ShimSnapshot:
+    """Immutable copy of a shim catalogue entry at issue time."""
+
+    __slots__ = ("id", "label", "thickness_dmm", "total_pieces")
+
+    def __init__(self, shim: ShimType):
+        self.id = shim.id
+        self.label = shim.label
+        self.thickness_dmm = shim.thickness_dmm
+        self.total_pieces = shim.total_pieces
+
+    def to_catalogue(self) -> dict:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "thickness_dmm": self.thickness_dmm,
+            "total_pieces": self.total_pieces,
+        }
+
+    def to_spec(self) -> solver.ShimTypeSpec:
+        return solver.ShimTypeSpec(
+            id=self.id,
+            label=self.label,
+            thickness_dmm=self.thickness_dmm,
+            total_pieces=self.total_pieces,
+        )
 
 
 @asynccontextmanager
@@ -125,27 +239,28 @@ def _validate_stack_ids(db: Session, stack: list[int]) -> None:
         )
 
 
-def _foot_spec(foot: Foot) -> solver.FootSpec:
-    return solver.FootSpec(
-        id=foot.id,
-        label=foot.label,
-        unshimmed_height_dmm=foot.unshimmed_height_dmm,
-        tightened=foot.tightened,
-        actual_stack=tuple(sorted(foot.actual_stack or [])),
-    )
+def _capture_snapshot(
+    db: Session,
+) -> tuple[tuple[FootSnapshot, ...], tuple[ShimSnapshot, ...]]:
+    """Read one consistent committed snapshot, then release the read lock.
 
-
-def _shim_specs(db: Session) -> tuple[solver.ShimTypeSpec, ...]:
-    shims = db.scalars(select(ShimType).order_by(ShimType.id)).all()
-    return tuple(
-        solver.ShimTypeSpec(
-            id=s.id,
-            label=s.label,
-            thickness_dmm=s.thickness_dmm,
-            total_pieces=s.total_pieces,
-        )
-        for s in shims
+    Everything that participates in solving and in archiving must come from
+    this snapshot, so a height correction, stock edit or foot deletion that
+    happens while the solver runs can neither mix states into the sheet nor
+    block on the sheet request's open transaction.
+    """
+    feet = tuple(
+        FootSnapshot(f)
+        for f in db.scalars(select(Foot).order_by(Foot.id)).all()
     )
+    shims = tuple(
+        ShimSnapshot(s)
+        for s in db.scalars(select(ShimType).order_by(ShimType.id)).all()
+    )
+    # Nothing was modified: end the implicit transaction so SQLite drops its
+    # read lock and concurrent on-site edits need not wait for the solver.
+    db.rollback()
+    return feet, shims
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -155,9 +270,19 @@ def _as_utc(value: datetime) -> datetime:
 def _decorate_sheet(sheet: ShimSheet) -> dict:
     """Turn a stored sheet into the response dict with per-line detail."""
     types = {int(t["id"]): t for t in sheet.shim_types}
+    # The foot id stored on a line is SET NULL once the foot is deleted.  The
+    # sheet's own foot snapshot keeps the id the line was opened with, so the
+    # query always returns the numbering used when the sheet was issued.
+    snapshot_id_by_label = {
+        str(state["label"]): int(state["foot_id"])
+        for state in (sheet.foot_states or [])
+    }
     lines = []
     rework_feet = []
     for line in sheet.lines:
+        foot_id = line.foot_id
+        if foot_id is None:
+            foot_id = snapshot_id_by_label.get(line.foot_label)
         detail = [
             StackPieceOut(
                 shim_type_id=type_id,
@@ -170,7 +295,7 @@ def _decorate_sheet(sheet: ShimSheet) -> dict:
             rework_feet.append(line.foot_label)
         lines.append(SheetLineOut(
             id=line.id,
-            foot_id=line.foot_id,
+            foot_id=foot_id,
             foot_label=line.foot_label,
             tightened=line.tightened,
             actual_stack=list(line.actual_stack or []),
@@ -411,6 +536,176 @@ def list_records(foot_id: int, db: Session = Depends(get_db)):
 # ------------------------------------------------------------------- sheets
 
 
+def _build_payload(
+    feet: tuple[FootSnapshot, ...],
+    shims: tuple[ShimSnapshot, ...],
+    outcome: solver.SolveOutcome | None,
+    reason: str | None,
+) -> SheetPayload:
+    """Assemble the sheet content purely from the snapshot (no ORM, no DB)."""
+    candidate_heights = outcome.candidate_heights_dmm if outcome else ()
+    label_by_id = {s.id: s.label for s in shims}
+    feet_by_id = {f.id: f for f in feet}
+    lines: list[LinePayload] = []
+
+    if outcome is not None and outcome.plan is not None:
+        plan = outcome.plan
+        feasible = True
+        target_height_dmm = plan.target_height_dmm
+        rework_count = plan.rework_count
+        total_pieces = plan.total_pieces
+        usage = {label_by_id[k]: v for k, v in plan.usage.items()}
+        kept_usage = {label_by_id[k]: v for k, v in plan.kept_usage.items()}
+        new_usage = {label_by_id[k]: v for k, v in plan.new_usage.items()}
+        for foot_plan in plan.feet:
+            foot = feet_by_id[foot_plan.foot_id]
+            lines.append(
+                LinePayload(
+                    foot_id=foot.id,
+                    foot_label=foot.label,
+                    tightened=foot.tightened,
+                    actual_stack=list(foot.actual_stack),
+                    required_add_dmm=foot_plan.required_add_dmm,
+                    stack=list(foot_plan.stack),
+                    rework=foot_plan.rework,
+                )
+            )
+    else:
+        # Even with no solution, keep one line per foot so the
+        # tightened/actual records remain visible on the sheet.
+        feasible = False
+        target_height_dmm = None
+        rework_count = 0
+        total_pieces = 0
+        usage = {}
+        kept_usage = {}
+        new_usage = {}
+        for foot in feet:
+            lines.append(
+                LinePayload(
+                    foot_id=foot.id,
+                    foot_label=foot.label,
+                    tightened=foot.tightened,
+                    actual_stack=list(foot.actual_stack),
+                    required_add_dmm=None,  # no suggestion was possible
+                    stack=[],
+                    rework=False,
+                )
+            )
+
+    return SheetPayload(
+        feasible=feasible,
+        reason=reason,
+        target_height_dmm=target_height_dmm,
+        rework_count=rework_count,
+        total_pieces=total_pieces,
+        candidate_heights_dmm=tuple(candidate_heights),
+        shim_types=tuple(s.to_catalogue() for s in shims),
+        usage=usage,
+        kept_usage=kept_usage,
+        new_usage=new_usage,
+        foot_states=tuple(f.to_state() for f in feet),
+        lines=tuple(lines),
+    )
+
+
+def _new_sheet_objects(payload: SheetPayload, detached_foot_ids: set[int]) -> ShimSheet:
+    """Build fresh ORM objects for one persist attempt."""
+    sheet = ShimSheet(
+        feasible=payload.feasible,
+        reason=payload.reason,
+        target_height_dmm=payload.target_height_dmm,
+        rework_count=payload.rework_count,
+        total_pieces=payload.total_pieces,
+        candidate_heights_dmm=list(payload.candidate_heights_dmm),
+        shim_types=[dict(t) for t in payload.shim_types],
+        usage=dict(payload.usage),
+        kept_usage=dict(payload.kept_usage),
+        new_usage=dict(payload.new_usage),
+        foot_states=[dict(s) for s in payload.foot_states],
+    )
+    for line in payload.lines:
+        sheet.lines.append(
+            SheetLine(
+                foot_id=None if line.foot_id in detached_foot_ids else line.foot_id,
+                foot_label=line.foot_label,
+                tightened=line.tightened,
+                actual_stack=list(line.actual_stack),
+                required_add_dmm=line.required_add_dmm,
+                stack=list(line.stack),
+                rework=line.rework,
+            )
+        )
+    return sheet
+
+
+def _persist_payload(
+    db: Session, payload: SheetPayload, feet: tuple[FootSnapshot, ...]
+) -> int:
+    """Persist an immutable sheet payload in a short write transaction.
+
+    A foot may be deleted while the solver runs, either before this function
+    reads the current ids or inside the write window.  Such a line cannot keep
+    a live foreign key, so it is stored with ``foot_id = NULL``; the original
+    number still lives in the sheet's foot snapshot and is restored on every
+    query.  Each attempt builds brand-new ORM objects, so a rollback leaves no
+    stale state behind and a write error never stores a half-sheet.
+    """
+    snapshot_ids = [f.id for f in feet]
+    last_exc: Exception | None = None
+
+    for attempt in range(2):
+        try:
+            if attempt == 0:
+                existing_ids = set(
+                    db.scalars(select(Foot.id).where(Foot.id.in_(snapshot_ids)))
+                )
+                detached = set(snapshot_ids) - existing_ids
+            else:
+                # Retry after a foreign-key race: detach every line key.  No
+                # data is lost because all numbers remain in foot_states.
+                detached = set(snapshot_ids)
+
+            sheet = _new_sheet_objects(payload, detached)
+            db.add(sheet)
+            db.commit()
+            return sheet.id
+        except OperationalError as exc:
+            db.rollback()
+            last_exc = exc
+            if attempt == 0 and "locked" in str(exc).lower():
+                logger.warning("sheet write hit a database lock, retrying once")
+                continue
+            logger.error("failed to persist shim sheet: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="配垫单写入失败，请重试；本次单据未保存",
+            ) from exc
+        except IntegrityError as exc:
+            db.rollback()
+            last_exc = exc
+            if attempt == 0:
+                logger.warning("sheet write hit a persistence race, retrying once")
+                continue
+            logger.error("failed to persist shim sheet: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="配垫单写入失败；本次单据未保存",
+            ) from exc
+        except Exception as exc:  # pragma: no cover - defensive safety net
+            db.rollback()
+            logger.error("failed to persist shim sheet: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="配垫单写入失败；本次单据未保存",
+            ) from exc
+
+    raise HTTPException(  # pragma: no cover
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="配垫单写入失败；本次单据未保存",
+    ) from last_exc
+
+
 @app.post(
     "/sheets",
     response_model=ShimSheetOut,
@@ -418,104 +713,41 @@ def list_records(foot_id: int, db: Session = Depends(get_db)):
     tags=["配垫单"],
 )
 def create_sheet(db: Session = Depends(get_db)):
-    """按最新记录开一张配垫单。
+    """按开单瞬间的已提交实况开一张配垫单。
 
     * 每脚至多两片，垫后同高，各厚度用量不超过总片数
     * 目标：先尽量减少返工脚数，再尽量减少垫片总片数
     * 保留原叠法的紧固脚继续占用其已实装垫片
     * 只出建议，不改实装记录；无解时同样保留单据并说明原因
+    * 参与求解和归档的板脚、实装叠法与垫片目录取自同一份实况快照；
+      求解期间现场的更正、库存调整或删脚不影响本单，也无需等待求解结束
     """
-    feet = db.scalars(select(Foot).order_by(Foot.id)).all()
-    shims = _shim_specs(db)
+    # 1) One consistent, already-committed snapshot; the read lock is
+    #    released immediately afterwards.
+    feet, shims = _capture_snapshot(db)
 
-    sheet = ShimSheet(
-        feasible=False,
-        shim_types=[
-            {
-                "id": s.id,
-                "label": s.label,
-                "thickness_dmm": s.thickness_dmm,
-                "total_pieces": s.total_pieces,
-            }
-            for s in shims
-        ],
-        foot_states=[
-            {
-                "foot_id": f.id,
-                "label": f.label,
-                "unshimmed_height_dmm": f.unshimmed_height_dmm,
-                "tightened": f.tightened,
-                "actual_stack": list(f.actual_stack or []),
-            }
-            for f in feet
-        ],
-    )
-
+    # 2) Pure computation outside any database transaction.
     reason: str | None = None
     if len(feet) < 2 or len(feet) > 6:
         reason = f"板脚数量须为 2～6 个，当前 {len(feet)} 个"
-        candidate_heights: tuple[int, ...] = ()
         outcome: solver.SolveOutcome | None = None
     else:
         try:
-            outcome = solver.solve([_foot_spec(f) for f in feet], shims)
+            outcome = solver.solve(
+                [f.to_spec() for f in feet],
+                [s.to_spec() for s in shims],
+            )
         except ValueError as exc:  # malformed stored data should not 500
             outcome = None
             reason = f"数据不完整，无法配垫：{exc}"
-        candidate_heights = outcome.candidate_heights_dmm if outcome else ()
         if outcome is not None and outcome.plan is None:
             reason = outcome.reason
 
-    label_by_id = {s.id: s.label for s in shims}
-    if outcome is not None and outcome.plan is not None:
-        plan = outcome.plan
-        sheet.feasible = True
-        sheet.target_height_dmm = plan.target_height_dmm
-        sheet.rework_count = plan.rework_count
-        sheet.total_pieces = plan.total_pieces
-        sheet.usage = {label_by_id[k]: v for k, v in plan.usage.items()}
-        sheet.kept_usage = {label_by_id[k]: v for k, v in plan.kept_usage.items()}
-        sheet.new_usage = {label_by_id[k]: v for k, v in plan.new_usage.items()}
-        by_id = {f.id: f for f in feet}
-        for foot_plan in plan.feet:
-            foot = by_id[foot_plan.foot_id]
-            sheet.lines.append(
-                SheetLine(
-                    foot_id=foot.id,
-                    foot_label=foot.label,
-                    tightened=foot.tightened,
-                    actual_stack=list(foot.actual_stack or []),
-                    required_add_dmm=foot_plan.required_add_dmm,
-                    stack=list(foot_plan.stack),
-                    rework=foot_plan.rework,
-                )
-            )
-    else:
-        sheet.feasible = False
-        sheet.rework_count = 0
-        sheet.total_pieces = 0
-        sheet.usage = {}
-        sheet.kept_usage = {}
-        sheet.new_usage = {}
-        # Even with no solution, keep one line per current foot so the
-        # tightened/actual records remain visible on the sheet.
-        for foot in feet:
-            sheet.lines.append(
-                SheetLine(
-                    foot_id=foot.id,
-                    foot_label=foot.label,
-                    tightened=foot.tightened,
-                    actual_stack=list(foot.actual_stack or []),
-                    required_add_dmm=None,  # no suggestion was possible
-                    stack=[],
-                    rework=False,
-                )
-            )
-    sheet.reason = reason
-    sheet.candidate_heights_dmm = list(candidate_heights)
-    db.add(sheet)
-    db.commit()
-    return _load_sheet(db, sheet.id)
+    # 3) Build immutable sheet content from the snapshot, then persist it in
+    #    a short write transaction that tolerates feet deleted meanwhile.
+    payload = _build_payload(feet, shims, outcome, reason)
+    sheet_id = _persist_payload(db, payload, feet)
+    return _load_sheet(db, sheet_id)
 
 
 @app.get("/sheets", response_model=list[SheetSummaryOut], tags=["配垫单"])
